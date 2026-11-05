@@ -109,12 +109,14 @@ class DefaultBinIdxDatasetFactory(BinIdxDatasetFactory):
 
     @classmethod
     def detect_path(cls, path: EPath) -> EnergonDatasetType | None:
-        if (
-            path.name.endswith(".bin")
-            and path.is_file()
-            and (path.parent / (path.name.removesuffix(".bin") + ".idx")).is_file()
-        ):
-            return EnergonDatasetType.BINIDX
+        # The data file is a .bin file, or a Vortex file with the same tokens.
+        for suffix in (".bin", ".vortex"):
+            if (
+                path.name.endswith(suffix)
+                and path.is_file()
+                and (path.parent / (path.name.removesuffix(suffix) + ".idx")).is_file()
+            ):
+                return EnergonDatasetType.BINIDX
         return None
 
     @classmethod
@@ -151,7 +153,8 @@ class DefaultBinIdxDatasetFactory(BinIdxDatasetFactory):
 
     def load_sample(self, sample: SampleRecord) -> CrudeSample:
         sample["__tags__"] = self.tags
-        if "tokens" in sample:
+        # A Vortex data file gives a new NumPy array, a .bin file gives bytes.
+        if "tokens" in sample and not isinstance(sample["tokens"], numpy.ndarray):
             sample["tokens"] = numpy.frombuffer(sample["tokens"], dtype=self._dtype).copy()
         return super().load_sample(sample)
 

@@ -35,8 +35,15 @@ from megatron.energon.dataset_config import load_config
 from megatron.energon.epathlib import EPath
 from megatron.energon.flavors import Sample
 from megatron.energon.flavors.binidx.binidx_reader import BinIdxReader, IdxReader
+from megatron.energon.flavors.dataset_type import EnergonDatasetType, get_dataset_type
 from megatron.energon.recipe.recipe import Recipe
 from megatron.energon.tools.prepare import command as prepare_command
+
+try:
+    import pyarrow as pa
+    import vortex
+except ImportError:
+    vortex = None
 
 # Speed up tests significantly by reducing the torch status check interval for broken worker shutdown
 try:
@@ -315,6 +322,74 @@ class TestBinIdxDataset(unittest.TestCase):
 
         self.assertEqual(order, list(range(num_docs)))
         self.assertEqual(len(val_loader), num_docs)
+
+    @unittest.skipIf(vortex is None, "vortex-data is not installed")
+    def test_vortex_data_file(self):
+        """A Vortex file with the tokens of the .bin file replaces the .bin file."""
+        num_docs = 300
+        doc_len = 1000
+        bin_path = self.create_binidx_dataset(
+            self.dataset_path / "vortex_tokens", num_docs=num_docs, doc_len=doc_len
+        )
+
+        # The tokens span several Vortex chunks, so some documents cross chunk boundaries.
+        vortex_path = bin_path.with_suffix(".vortex")
+        tokens = np.fromfile(str(bin_path), dtype=np.int32)
+        vortex.io.write(vortex.array(pa.array(tokens)), str(vortex_path))
+        bin_path.unlink()
+
+        self.assertEqual(get_dataset_type(EPath(vortex_path)), EnergonDatasetType.BINIDX)
+
+        for num_workers in (0, 2):
+            with self.subTest(num_workers=num_workers):
+                val_loader = get_loader(
+                    get_val_dataset(
+                        vortex_path,
+                        worker_config=WorkerConfig(rank=0, world_size=1, num_workers=num_workers),
+                        batch_size=1,
+                        task_encoder=BinIdxStatsEncoder(),
+                    )
+                )
+
+                seen = []
+                for batch in val_loader:
+                    doc_idx = int(batch.doc_idx[0])
+                    first = 1 + doc_idx * doc_len
+                    self.assertEqual(int(batch.seq_len[0]), doc_len)
+                    self.assertEqual(int(batch.first_token[0]), first)
+                    self.assertEqual(
+                        int(batch.token_sum[0]), int(np.arange(first, first + doc_len).sum())
+                    )
+                    seen.append(doc_idx)
+                self.assertEqual(sorted(seen), list(range(num_docs)))
+
+        # Random 32-bit tokens stay without compression and are read as views into the map.
+        random_tokens = np.random.default_rng(0).integers(-(2**31), 2**31 - 1, len(tokens))
+        random_tokens = random_tokens.astype(np.int32)
+        random_tokens.tofile(str(bin_path))
+        vortex.io.write(vortex.array(pa.array(random_tokens)), str(vortex_path))
+
+        bin_reader = BinIdxReader(EPath(bin_path))
+        vortex_reader = BinIdxReader(EPath(vortex_path))
+        try:
+            for idx in range(num_docs):
+                np.testing.assert_array_equal(
+                    vortex_reader[idx]["tokens"],
+                    np.frombuffer(bin_reader[idx]["tokens"], dtype=np.int32),
+                )
+        finally:
+            bin_reader.close()
+            vortex_reader.close()
+        bin_path.unlink()
+
+        # A Vortex file with fewer tokens than the .idx file expects is rejected.
+        vortex.io.write(vortex.array(pa.array(tokens[:-1])), str(vortex_path))
+        reader = BinIdxReader(EPath(vortex_path))
+        try:
+            with self.assertRaisesRegex(ValueError, "Does the .vortex file match"):
+                reader[num_docs - 1]
+        finally:
+            reader.close()
 
     def test_recipe_single_dataset_reference(self):
         self.create_binidx_dataset(

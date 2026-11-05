@@ -11,6 +11,7 @@ from megatron.energon.epathlib import EPath
 from megatron.energon.epathlib.mapped_array import EPathMappedArray
 from megatron.energon.flavors.common.reader import SamplePartFileReader
 from megatron.energon.flavors.common.sample_record import FilteredSample, IndexedRestoreKey
+from megatron.energon.flavors.vortex.vortex_reader import VortexTokenReader
 from megatron.energon.source_info import SourceInfo
 from megatron.energon.worker_local import WorkerLocalResource
 
@@ -30,6 +31,9 @@ _DTYPE_FROM_CODE = {
 
 
 def _idx_path(bin_path: EPath) -> EPath:
+    """Return the .idx path of a data file, which is a .bin file or a Vortex token file."""
+    if bin_path.name.endswith(".vortex"):
+        return bin_path.parent / (bin_path.name.removesuffix(".vortex") + ".idx")
     return bin_path.parent / (bin_path.name.removesuffix(".bin") + ".idx")
 
 
@@ -160,9 +164,16 @@ class MMapIdxReader(IIdxReader):
 class BinIdxReader(WorkerLocalResource, SamplePartFileReader[FilteredSample]):
     """
     Reader for Megatron-LM pre-tokenized binary dataset files (.bin + .idx).
+
+    The data file can also be a Vortex (.vortex) file that holds the tokens of the .bin file, as
+    written by the Megatron-LM conversion tool. Then the tokens are a NumPy array, not bytes.
     """
 
-    _worker_local_fields = {"_lazy_idx_reader": lambda: None, "_bin_file": lambda: None}
+    _worker_local_fields = {
+        "_lazy_idx_reader": lambda: None,
+        "_bin_file": lambda: None,
+        "_vortex_tokens": lambda: None,
+    }
 
     bin_path: EPath
     _bin_size: int
@@ -173,6 +184,7 @@ class BinIdxReader(WorkerLocalResource, SamplePartFileReader[FilteredSample]):
     # reader can be reused after close().
     _lazy_idx_reader: IIdxReader | None = None
     _bin_file: BinaryIO | None = None
+    _vortex_tokens: VortexTokenReader | None = None
 
     def __init__(
         self,
@@ -226,7 +238,7 @@ class BinIdxReader(WorkerLocalResource, SamplePartFileReader[FilteredSample]):
         )
 
         if full_entry_name:
-            return self._read_tokens(idx), source_info
+            return bytes(self._read_tokens(idx)), source_info
 
         sample = FilteredSample(
             __key__=key,
@@ -238,9 +250,12 @@ class BinIdxReader(WorkerLocalResource, SamplePartFileReader[FilteredSample]):
             sample["tokens"] = self._read_tokens(idx)
         return sample
 
-    def _read_tokens(self, idx: int) -> bytes:
+    def _read_tokens(self, idx: int) -> bytes | np.ndarray:
         byte_offset = self._idx_reader.pointer(idx)
         byte_length = self._idx_reader.length(idx) * self._idx_reader.dtype_size
+
+        if self.bin_path.name.endswith(".vortex"):
+            return self._read_vortex_tokens(idx, byte_offset, byte_length)
 
         if self._bin_file is None:
             self._bin_file = self.bin_path.open("rb")
@@ -253,6 +268,28 @@ class BinIdxReader(WorkerLocalResource, SamplePartFileReader[FilteredSample]):
                 f"Does the .bin match its .idx?"
             )
         return token_bytes
+
+    def _read_vortex_tokens(self, idx: int, byte_offset: int, byte_length: int) -> np.ndarray:
+        if self._vortex_tokens is None:
+            tokens = VortexTokenReader(self.bin_path)
+            if tokens.dtype != np.dtype(self._idx_reader.dtype):
+                tokens.close()
+                raise ValueError(
+                    f"The Vortex file {self.bin_path} holds {tokens.dtype} tokens, but its .idx "
+                    f"file expects {np.dtype(self._idx_reader.dtype)} tokens"
+                )
+            self._vortex_tokens = tokens
+
+        dtype_size = self._idx_reader.dtype_size
+        start = int(byte_offset) // dtype_size
+        count = int(byte_length) // dtype_size
+        if start + count > len(self._vortex_tokens):
+            raise ValueError(
+                f"Truncated or mismatched Vortex file {self.bin_path}: sample {idx} expects "
+                f"tokens [{start}, {start + count}), but the file has {len(self._vortex_tokens)} "
+                f"tokens. Does the .vortex file match its .idx?"
+            )
+        return self._vortex_tokens.read(start, count)
 
     def list_all_samples(self) -> Generator[Tuple[str, int, int], None, None]:
         for i in range(len(self)):
@@ -277,6 +314,9 @@ class BinIdxReader(WorkerLocalResource, SamplePartFileReader[FilteredSample]):
             if self._bin_file is not None:
                 self._bin_file.close()
                 self._bin_file = None
+            if self._vortex_tokens is not None:
+                self._vortex_tokens.close()
+                self._vortex_tokens = None
         finally:
             if self._lazy_idx_reader is not None:
                 self._lazy_idx_reader.close()
