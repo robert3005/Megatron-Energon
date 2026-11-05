@@ -8,8 +8,8 @@ The aim of data preparation is to convert your data to a format that the energon
 Energon's primary prepared format is a manifest dataset with extra information stored in a folder called `.nv-meta`.
 The most common manifest-backed format is [WebDataset](https://github.com/webdataset/webdataset).
 Below in [](data-on-disk) we explain the details about this format.
-We also support direct JSONL, Parquet, and [Megatron-LM BinIdx](binidx-dataset)
-datasets, which are interpreted as [crude data](crude-data).
+We also support direct JSONL, Parquet, [Megatron-LM BinIdx](binidx-dataset), and
+[Vortex](vortex-dataset) datasets, which are interpreted as [crude data](crude-data).
 
 ## Important Considerations
 
@@ -340,6 +340,93 @@ splits:
 
 A BinIdx pair has no internal train/validation/test split. Use different file
 pairs or recipe subsets when the training and evaluation data must differ.
+
+The data file can also be a [Vortex](vortex-dataset) file that holds the same tokens as the
+`.bin` file, in the same order, for example a file from the Megatron-LM tool
+`tools/convert_bin_to_vortex.py`. The `.idx` file does not change. Pass the `.vortex` path in
+place of the `.bin` path. The samples are the same, and the file is usually smaller. This needs
+`pip install "megatron-energon[vortex]"`.
+
+```text
+my_dataset/
+├── tokens.vortex
+└── tokens.idx
+```
+
+(vortex-dataset)=
+## Using a Vortex Dataset
+
+Energon can load [Vortex](https://vortex.dev) files directly as crude data. Vortex is a
+compressed columnar file format. A Vortex file is usually much smaller than the same data as
+JSONL, and Energon reads it much faster. Install the optional dependency first:
+
+```shell
+pip install "megatron-energon[vortex]"
+```
+
+The file must hold a table: each row becomes one sample, and each column becomes one part of
+the sample. Column names must not start with `__`. You can write a Vortex file from a PyArrow
+table:
+
+```python
+import pyarrow as pa
+import vortex
+
+table = pa.table({
+    "text": ["The first document", "The second document"],
+    "tokens": [[101, 2034, 6254], [101, 2117, 6254]],
+})
+vortex.io.write(table, "/data/my_dataset.vortex")
+```
+
+### A Single Vortex File
+
+Pass the `.vortex` path to {py:func}`get_train_dataset <megatron.energon.get_train_dataset>`,
+{py:func}`get_val_dataset <megatron.energon.get_val_dataset>` or a recipe. A Vortex file
+stores its row count, so it needs no `energon prepare` step, no index and no `.nv-meta`
+directory.
+
+The default factory yields a {py:class}`CrudeSample <megatron.energon.CrudeSample>` with:
+
+* one entry for each column, for example `sample["text"]` and `sample["tokens"]`,
+* `sample["__key__"]`: the decimal row index as a string, and
+* the standard Energon source and restore metadata.
+
+A list of integers or floats, such as `tokens`, becomes a one-dimensional NumPy array. All other
+values become Python objects: strings, bytes, numbers, lists, dictionaries for struct columns,
+and `None` for null values.
+
+Use a cooker to convert the crude sample to the sample type of your task, as shown for
+[BinIdx datasets](binidx-dataset). When a cooker has a `part_filter`, Energon reads only the
+columns that the filter accepts. This makes the loading faster when you need only some columns:
+
+```python
+class TokenTaskEncoder(DefaultTaskEncoder):
+    cookers = [Cooker(cook=cook_tokens, part_filter=lambda part: part == "tokens")]
+```
+
+Energon memory-maps local Vortex files. Remote files (`msc://`) are read with range requests.
+A single Vortex file has no internal train/validation/test split.
+
+### A Directory of Vortex Shards
+
+Use a directory of Vortex shards for large datasets, or when train/validation/test splits are
+assigned by shard. Energon discovers `.vortex` files recursively. Prepare the directory as for
+[JSONL shards](create-jsonl-dataset):
+
+```shell
+energon prepare /path/to/my_vortex_dataset \
+    --split-parts 'train:train/.*' \
+    --split-parts 'val:validation/.*' \
+    --non-interactive
+```
+
+Preparation reads the row count of each shard and writes the `.nv-meta` manifest. It does not
+write files next to the shards. All shards must have the same columns. If the row count of a
+shard does not agree with the manifest, reading that shard fails. Run `energon prepare` again
+(with `--force-overwrite` in non-interactive workflows) after you change shards. If a
+directory has tar files, `energon prepare` prepares it as a WebDataset and ignores the Vortex
+files. A directory with both JSONL and Vortex files needs `--exclude` to select one format.
 
 (wds-format)=
 ## Step 1: Creating a WebDataset
@@ -731,7 +818,7 @@ For more information please also read [](custom-sample-loader).
 
 The energon library supports loading large multi-modal datasets from disk. A
 manifest-backed WebDataset must comply with the format described in this
-section; direct JSONL, Parquet, and BinIdx datasets use the layouts above.
+section; direct JSONL, Parquet, BinIdx, and Vortex datasets use the layouts above.
 
 A valid energon dataset must contain an `.nv-meta` folder with certain files as shown below.
 

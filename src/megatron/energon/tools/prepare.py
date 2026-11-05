@@ -6,11 +6,12 @@ import inspect
 import json
 import re
 import typing
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from itertools import chain
 from pathlib import Path
 from types import FunctionType
-from typing import Any, List, Optional, Tuple, Type
+from typing import Any, Callable, List, Optional, Tuple, Type
 
 import click
 import yaml
@@ -28,6 +29,7 @@ from megatron.energon.flavors.common.manifest.types import ShardInfo
 from megatron.energon.flavors.common.manifest.write import write_manifest_dataset_metadata
 from megatron.energon.flavors.dataset_type import EnergonDatasetType, get_dataset_type
 from megatron.energon.flavors.parquet.prepare import scan_parquet_dataset, scan_parquet_file
+from megatron.energon.flavors.vortex.vortex_reader import count_vortex_rows
 from megatron.energon.media.extractor import MediaFilterConfig
 from megatron.energon.recipe.loader import prepare_recipe
 
@@ -95,9 +97,9 @@ def printify_json(data: Any) -> Any:
     return data
 
 
-def _discover_jsonl_shards(path: EPath, exclude: str) -> list[tuple[str, EPath]]:
+def _discover_shards(path: EPath, exclude: str, suffix: str) -> list[tuple[str, EPath]]:
     shards = []
-    for shard_path in sorted(path.glob("**/*.jsonl"), key=lambda candidate: candidate.url):
+    for shard_path in sorted(path.glob(f"**/*{suffix}"), key=lambda candidate: candidate.url):
         if not shard_path.is_file():
             continue
         rel_path = shard_path.relative_to(path)
@@ -107,6 +109,41 @@ def _discover_jsonl_shards(path: EPath, exclude: str) -> list[tuple[str, EPath]]
             continue
         shards.append((rel_path, shard_path))
     return shards
+
+
+@dataclasses.dataclass(frozen=True)
+class _ShardFormat:
+    """A format of single-file shards that `energon prepare` can prepare as a directory."""
+
+    #: The name of the format in messages
+    kind: str
+    #: The file name suffix of the shards
+    suffix: str
+    #: Prepares one shard and returns its sample count
+    count_samples: Callable[[EPath], int]
+    #: The dataset factory class to write to the dataset.yaml
+    dataset_class: str
+    #: Whether the shards can be prepared at the same time
+    parallel: bool
+
+
+_SHARD_FORMATS = (
+    _ShardFormat(
+        kind="JSONL",
+        suffix=".jsonl",
+        count_samples=CrudeJsonlDatasetFactory.prepare_dataset,
+        dataset_class="DefaultCrudeJsonlShardListDatasetFactory",
+        parallel=False,
+    ),
+    _ShardFormat(
+        kind="Vortex",
+        suffix=".vortex",
+        # A Vortex file needs no index: its footer holds the row count.
+        count_samples=count_vortex_rows,
+        dataset_class="DefaultCrudeVortexShardListDatasetFactory",
+        parallel=True,
+    ),
+)
 
 
 def _has_tar_shards(path: EPath, exclude: str) -> bool:
@@ -130,15 +167,16 @@ def _discover_parquet_shards(path: EPath, exclude: str) -> list[tuple[str, EPath
     return shards
 
 
-def _is_jsonl_shard_manifest(path: EPath) -> bool:
+def _shard_manifest_class(path: EPath) -> Optional[str]:
+    """Return the dataset class of a prepared shard directory, or None if there is none."""
     dataset_yaml = path / MAIN_FOLDER_NAME / "dataset.yaml"
     if not dataset_yaml.is_file():
-        return False
+        return None
     with dataset_yaml.open("r") as f:
         dataset_definition = yaml.safe_load(f)
     if not isinstance(dataset_definition, dict):
-        return False
-    return dataset_definition.get("__class__") == "DefaultCrudeJsonlShardListDatasetFactory"
+        return None
+    return dataset_definition.get("__class__")
 
 
 def _is_parquet_shard_manifest(path: EPath) -> bool:
@@ -179,9 +217,13 @@ def _jsonl_split_parts_ratio(
     return [("train", split[0]), ("val", split[1]), ("test", split[2])]
 
 
-def _prepare_jsonl_shard_directory(
+def _prepare_shard_directory(
     path: EPath,
     *,
+    kind: str,
+    count_samples: Callable[[EPath], int],
+    dataset_class: str,
+    num_workers: int,
     shards: list[tuple[str, EPath]],
     progress: bool,
     split_parts: Optional[List[str]],
@@ -192,25 +234,38 @@ def _prepare_jsonl_shard_directory(
     index_only: bool,
     skip_dataset_yaml: bool,
 ) -> None:
+    """Prepare a directory of single-file shards, such as JSONL or Vortex files.
+
+    Args:
+        kind: The name of the shard format in messages, for example "JSONL".
+        count_samples: Prepares one shard and returns its sample count.
+        dataset_class: The dataset factory class to write to the dataset.yaml.
+        num_workers: The number of shards to prepare at the same time.
+    """
     if not index_only and check_dataset_info_present(path) and not force_overwrite:
         if non_interactive:
             raise click.ClickException(
-                "JSONL shard dataset has already been prepared. Use --force-overwrite to overwrite."
+                f"{kind} shard dataset has already been prepared. Use --force-overwrite to overwrite."
             )
         if not click.confirm(
-            "It seems the JSONL shard dataset had already been prepared. Do you want to continue?"
+            f"It seems the {kind} shard dataset had already been prepared. Do you want to continue?"
         ):
             return
 
-    print("Preparing jsonl shard dataset...")
-    click.echo(f"Found {len(shards)} JSONL shard files.")
+    print(f"Preparing {kind.lower()} shard dataset...")
+    click.echo(f"Found {len(shards)} {kind} shard files.")
     shard_counts = {}
-    iterable = shards
-    if progress:
-        iterable = click.progressbar(shards, label="Indexing JSONL shards", show_pos=True)
-    with iterable if progress else nullcontext(iterable) as shard_iter:
-        for rel_path, shard_path in shard_iter:
-            shard_counts[rel_path] = CrudeJsonlDatasetFactory.prepare_dataset(shard_path)
+    with ThreadPoolExecutor(max_workers=max(1, num_workers)) as executor:
+        # map keeps the shard order, also when later shards finish first.
+        counts = executor.map(count_samples, [shard_path for _rel_path, shard_path in shards])
+        iterable = zip((rel_path for rel_path, _shard_path in shards), counts)
+        if progress:
+            iterable = click.progressbar(
+                iterable, length=len(shards), label=f"Indexing {kind} shards", show_pos=True
+            )
+        with iterable if progress else nullcontext(iterable) as shard_iter:
+            for rel_path, count in shard_iter:
+                shard_counts[rel_path] = count
 
     if index_only:
         print(f"Done. Indexed {sum(shard_counts.values())} samples.")
@@ -220,9 +275,9 @@ def _prepare_jsonl_shard_directory(
     if not skip_dataset_yaml:
         dataset_definition = {
             "__module__": "megatron.energon",
-            "__class__": "DefaultCrudeJsonlShardListDatasetFactory",
+            "__class__": dataset_class,
         }
-    jsonl_shards = [
+    shard_infos = [
         ShardInfo(name=rel_path, path=shard_path, count=shard_counts[rel_path])
         for rel_path, shard_path in shards
     ]
@@ -237,7 +292,7 @@ def _prepare_jsonl_shard_directory(
         )
     write_manifest_dataset_metadata(
         path,
-        shards=jsonl_shards,
+        shards=shard_infos,
         split_config="split.yaml",
         split_parts_ratio=split_parts_ratio,
         split_parts_patterns=split_parts_patterns,
@@ -481,14 +536,51 @@ def command(
     elif ds_type == EnergonDatasetType.BINIDX:
         print("BinIdx datasets need no preparation; pass the .bin path to the loader directly.")
         return
-    elif ds_type == EnergonDatasetType.MANIFEST_DATASET and _is_jsonl_shard_manifest(path):
+    elif ds_type == EnergonDatasetType.VORTEX:
+        print("Vortex files need no preparation; pass the .vortex path to the loader directly.")
+        return
+
+    shard_format = None
+    shards = []
+    if ds_type == EnergonDatasetType.MANIFEST_DATASET:
+        manifest_class = _shard_manifest_class(path)
+        for candidate in _SHARD_FORMATS:
+            if candidate.dataset_class == manifest_class:
+                shard_format = candidate
+                shards = _discover_shards(path, exclude, candidate.suffix)
+    elif ds_type == EnergonDatasetType.INVALID and path.is_dir():
+        found = [
+            (candidate, candidate_shards)
+            for candidate in _SHARD_FORMATS
+            if (candidate_shards := _discover_shards(path, exclude, candidate.suffix))
+        ]
+        if found and _has_tar_shards(path, exclude):
+            # Tars win so that WebDatasets shipping side files keep preparing as before.
+            for candidate, candidate_shards in found:
+                click.echo(
+                    f"Ignoring {len(candidate_shards)} {candidate.kind} file(s) because tar "
+                    "shards were found. Use --exclude to select the shards to prepare."
+                )
+        elif len(found) > 1:
+            kinds = " and ".join(candidate.kind for candidate, _ in found)
+            raise click.ClickException(
+                f"Found {kinds} files. Use --exclude to select the shards to prepare."
+            )
+        elif found:
+            shard_format, shards = found[0]
+
+    if shard_format is not None:
         if do_media_metadata:
             raise click.ClickException(
-                "JSONL datasets do not support media metadata. Remove --media-metadata-by-... to continue."
+                f"{shard_format.kind} datasets do not support media metadata. Remove --media-metadata-by-... to continue."
             )
-        _prepare_jsonl_shard_directory(
+        _prepare_shard_directory(
             path,
-            shards=_discover_jsonl_shards(path, exclude),
+            kind=shard_format.kind,
+            count_samples=shard_format.count_samples,
+            dataset_class=shard_format.dataset_class,
+            num_workers=num_workers if shard_format.parallel else 1,
+            shards=shards,
             progress=progress,
             split_parts=list(split_parts) if split_parts is not None else None,
             shuffle_shards=shuffle_tars,
@@ -534,37 +626,9 @@ def command(
 
     assert path.is_dir(), f"Path {path} is not a known dataset type"
 
-    jsonl_shards = (
-        _discover_jsonl_shards(path, exclude) if ds_type == EnergonDatasetType.INVALID else []
-    )
-    if jsonl_shards and _has_tar_shards(path, exclude):
-        # Tars win so that WebDatasets shipping JSONL side files keep preparing as before.
-        click.echo(
-            f"Ignoring {len(jsonl_shards)} JSONL file(s) because tar shards were found. "
-            "Use --exclude to select the shards to prepare."
-        )
-        jsonl_shards = []
     parquet_shards = (
         _discover_parquet_shards(path, exclude) if ds_type == EnergonDatasetType.INVALID else []
     )
-    if jsonl_shards:
-        if do_media_metadata:
-            raise click.ClickException(
-                "JSONL datasets do not support media metadata. Remove --media-metadata-by-... to continue."
-            )
-        _prepare_jsonl_shard_directory(
-            path,
-            shards=jsonl_shards,
-            progress=progress,
-            split_parts=list(split_parts) if split_parts is not None else None,
-            shuffle_shards=shuffle_tars,
-            non_interactive=non_interactive,
-            split_ratio=split_ratio,
-            force_overwrite=force_overwrite,
-            index_only=tar_index_only,
-            skip_dataset_yaml=skip_dataset_yaml,
-        )
-        return
     if parquet_shards:
         if do_media_metadata:
             raise click.ClickException(

@@ -82,8 +82,13 @@ tar_patcher = [
   "numba",
 ]
 
+# Dependencies for Vortex (.vortex) datasets
+vortex = [
+  "vortex-data>=0.90.0",
+]
+
 all = [
-  "megatron-energon[av_decode,aistore,azure-storage-blob,dev,google-cloud-storage,huggingface,oci,parquet,s3,tar_patcher,transforms]",
+  "megatron-energon[av_decode,aistore,azure-storage-blob,dev,google-cloud-storage,huggingface,oci,parquet,s3,tar_patcher,transforms,vortex]",
 ]
 
 [project.urls]

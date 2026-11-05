@@ -17,6 +17,7 @@ class EnergonDatasetType(Enum):
     JSONL = "jsonl"
     BINIDX = "binidx"
     PARQUET = "parquet"
+    VORTEX = "vortex"
     FILESYSTEM = "filesystem"
     INVALID = "invalid"
 

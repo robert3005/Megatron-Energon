@@ -14,7 +14,7 @@ energon prepare /mnt/data/my_captioning_webdataset
 
 The above command will scan your existing off-the-shelf [web dataset](https://webdataset.github.io/webdataset/)
 and add the [needed metadata](data-on-disk) to make it compatible with Energon.
-The same command can also prepare JSONL files and Parquet shard directories.
+The same command can also prepare JSONL files and directories of JSONL, Parquet, or Vortex shards.
 
 Below, you can see the available sub-commands under `energon`.
 
@@ -33,6 +33,7 @@ This will help make the dataset compliant with our [format](data-on-disk).
 
 For WebDataset and manifest-backed shard directories, the tool will ask you for a train/val/test split and how to assign fields to the corresponding sample type in Energon.
 For single-file JSONL and Parquet datasets, preparation only validates or creates the lightweight sidecar index needed for direct loading.
+Single Vortex files need no preparation.
 
 See [Data Preparation](../basic/data_prep) for more details on how to use this command.
 

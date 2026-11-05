@@ -49,6 +49,12 @@ from megatron.energon.flavors.similarity_interleaved import (
 )
 from megatron.energon.flavors.text import TextSample, TextWebdataset
 from megatron.energon.flavors.vid_qa import VidQASample, VidQAWebdataset
+from megatron.energon.flavors.vortex import (
+    CrudeVortexDatasetFactory,
+    CrudeVortexShardListDatasetFactory,
+    DefaultCrudeVortexDatasetFactory,
+    DefaultCrudeVortexShardListDatasetFactory,
+)
 from megatron.energon.flavors.vqa import VQASample, VQAWebdataset
 from megatron.energon.flavors.vqa_and_ocr import VQAOCRWebdataset
 from megatron.energon.flavors.webdataset import (
@@ -75,10 +81,14 @@ __all__ = [
     "CrudeJsonlDatasetFactory",
     "CrudeJsonlShardListDatasetFactory",
     "CrudeSample",
+    "CrudeVortexDatasetFactory",
+    "CrudeVortexShardListDatasetFactory",
     "CrudeWebdataset",
     "DefaultBinIdxDatasetFactory",
     "DefaultCrudeJsonlDatasetFactory",
     "DefaultCrudeJsonlShardListDatasetFactory",
+    "DefaultCrudeVortexDatasetFactory",
+    "DefaultCrudeVortexShardListDatasetFactory",
     "DefaultDecoderWebdatasetFactory",
     "DefaultGenericWebdatasetFactory",
     "DefaultParquetDatasetFactory",
