@@ -34,6 +34,7 @@ from megatron.energon import (
 )
 from megatron.energon.epathlib import EPath
 from megatron.energon.flavors.dataset_type import EnergonDatasetType, get_dataset_type
+from megatron.energon.flavors.vortex import VortexReader
 from megatron.energon.tools.prepare import command as prepare_command
 from tests.epath_s3_emulator import setup_s3_emulator
 
@@ -234,6 +235,44 @@ class TestVortexDataset(unittest.TestCase):
 
         assert restored == expected
 
+    def test_get_samples(self):
+        reader = VortexReader(EPath(self.vortex_path), block_cache_size=4)
+
+        cases = {
+            "rows across chunks": list(range(8000, 8500)),
+            "scattered rows": [3, 9000, 17, 19999, 8192],
+            "unsorted repeats": [7, 3, 7, 12000, 3],
+            "repeat and gap": [5, 5, 7],
+            "many rows of one chunk": list(range(0, 8192, 3)),
+            "empty": [],
+        }
+        for name, indices in cases.items():
+            with self.subTest(name):
+                # The second read gets the rows from the decoded blocks.
+                for _ in range(2):
+                    samples = reader.get_samples(indices)
+                    assert [sample["id"] for sample in samples] == indices
+                    assert all(set(sample) == {"id", "text", "tokens"} for sample in samples)
+                    self.assert_rows(
+                        [(s["id"], s["text"], s["tokens"]) for s in samples],
+                        sorted(indices),
+                    )
+
+        # Each row owns its tokens.
+        first, second = reader.get_samples([10, 11])
+        first["tokens"][:] = -1
+        np.testing.assert_array_equal(second["tokens"], expected_tokens(11))
+        np.testing.assert_array_equal(reader.get_samples([10])[0]["tokens"], expected_tokens(10))
+
+        with self.assertRaises(IndexError):
+            reader.get_samples([0, NUM_ROWS])
+
+        filtered = VortexReader(EPath(self.vortex_path), part_filter=lambda part: part == "text")
+        assert filtered.get_samples([2, 1]) == [{"text": "text 2"}, {"text": "text 1"}]
+
+        reader.close()
+        filtered.close()
+
     def test_values_with_nulls_and_nested_types(self):
         path = self.dataset_path / "nested.vortex"
         table = pa.table(
@@ -260,6 +299,13 @@ class TestVortexDataset(unittest.TestCase):
         assert [sample["words"] for sample in samples] == [["a"], [], None]
         assert [sample["meta"] for sample in samples] == [{"x": 1}, {"x": None}, None]
         assert [sample["score"] for sample in samples] == [0.5, None, 2.0]
+
+        # A batch read gives the same values.
+        batch = VortexReader(EPath(path)).get_samples([2, 1, 0, 1])
+        assert [sample["words"] for sample in batch] == [None, [], ["a"], []]
+        assert batch[1]["tokens"] is None and batch[3]["tokens"] is None
+        np.testing.assert_array_equal(batch[0]["tokens"], [3])
+        np.testing.assert_array_equal(batch[2]["tokens"], [1, 2])
 
     def test_prepared_shard_directory(self):
         shard_dir = self.dataset_path / "shards"
@@ -294,6 +340,11 @@ class TestVortexDataset(unittest.TestCase):
             training=False,
             worker_config=WorkerConfig(rank=0, world_size=1, num_workers=0),
         )
+        # A batch read crosses the shards.
+        reader = VortexReader(EPath(shard_dir), factory.shards)
+        assert [sample["id"] for sample in reader.get_samples([44, 45, 0])] == [74, 0, 30]
+        reader.close()
+
         store = factory.as_file_store()
         # The shards are in path order, so the nested shard holds the first 45 samples.
         text, source = store["50.text"]

@@ -1,11 +1,11 @@
 # Copyright (c) 2025, NVIDIA CORPORATION.
 # SPDX-License-Identifier: BSD-3-Clause
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from itertools import accumulate
 from types import ModuleType
-from typing import Any, BinaryIO, Callable, Optional
+from typing import Any, BinaryIO, Callable, Optional, Sequence
 
 import numpy as np
 
@@ -137,27 +137,95 @@ class _DecodedBlock:
     The columns are converted to Python values only when the first row of the block is read.
     """
 
-    __slots__ = ("start", "stop", "_arrays", "_getters")
+    __slots__ = ("start", "stop", "_arrays", "_columns", "_getters")
 
     def __init__(self, start: int, stop: int, arrays: list[Any]):
         self.start = start
         self.stop = stop
         self._arrays = arrays
+        self._columns: Optional[list[_ObjectColumn | _NumberListColumn]] = None
         self._getters: Optional[list[Callable[[int], Any]]] = None
 
     def values(self, row: int) -> list[Any]:
         """Get the values of all columns of a row of the file, in column order."""
         getters = self._getters
         if getters is None:
-            getters = self._getters = [_row_getter(array) for array in self._arrays]
-            self._arrays = None
+            getters = [column.row for column in self._convert()]
 
         row -= self.start
         return [get_row(row) for get_row in getters]
 
+    def column_values(self, start: int, stop: int) -> list[list[Any]]:
+        """Get the values of the rows ``[start, stop)`` of the file, as one list per column."""
+        start -= self.start
+        stop -= self.start
+        return [column.rows(start, stop) for column in self._convert()]
 
-def _row_getter(array: Any) -> Callable[[int], Any]:
-    """Make a function that gets the value of one row of an Arrow array.
+    def _convert(self) -> list["_ObjectColumn | _NumberListColumn"]:
+        columns = self._columns
+        if columns is None:
+            columns = self._columns = [_convert_column(array) for array in self._arrays]
+            self._getters = [column.row for column in columns]
+            self._arrays = None
+
+        return columns
+
+
+class _ObjectColumn:
+    """A column of Python objects."""
+
+    __slots__ = ("row", "_items")
+
+    def __init__(self, items: list[Any]):
+        self._items = items
+        self.row: Callable[[int], Any] = items.__getitem__
+
+    def rows(self, start: int, stop: int) -> list[Any]:
+        return self._items[start:stop]
+
+
+class _NumberListColumn:
+    """A column of lists of numbers, which become NumPy arrays.
+
+    Each row is a copy, so that each sample owns its memory: a view would keep the full decoded
+    block alive, and would be read-only.
+    """
+
+    __slots__ = ("row", "_values", "_offsets", "_valid")
+
+    def __init__(self, values: np.ndarray, offsets: np.ndarray, valid: Optional[np.ndarray]):
+        self._values = values
+        self._offsets = offsets
+        self._valid = valid
+
+        if valid is None:
+            self.row: Callable[[int], Any] = lambda row: values[
+                offsets[row] : offsets[row + 1]
+            ].copy()
+        else:
+            self.row = lambda row: (
+                values[offsets[row] : offsets[row + 1]].copy() if valid[row] else None
+            )
+
+    def rows(self, start: int, stop: int) -> list[Optional[np.ndarray]]:
+        # One copy holds the values of all rows, and each row is a view into it. The rows do not
+        # overlap, so each row is still independent and writable, and the copy holds only the
+        # requested rows.
+        offsets = self._offsets[start : stop + 1]
+        base = offsets[0]
+        values = self._values[base : offsets[-1]].copy()
+        bounds = (offsets - base).tolist()
+        rows = [values[row_start:row_stop] for row_start, row_stop in zip(bounds, bounds[1:])]
+
+        if self._valid is not None:
+            valid = self._valid[start:stop].tolist()
+            rows = [row if is_valid else None for row, is_valid in zip(rows, valid)]
+
+        return rows
+
+
+def _convert_column(array: Any) -> _ObjectColumn | _NumberListColumn:
+    """Convert a decoded Arrow array to a column of Python values.
 
     A list of numbers becomes a NumPy array for each row, which is what a training loop wants for
     tokens and embeddings. All other values become Python objects.
@@ -170,26 +238,23 @@ def _row_getter(array: Any) -> Callable[[int], Any]:
         values = array.values
         if _is_number(values.type) and values.null_count == 0:
             offsets = array.offsets.to_numpy()
-            return _list_row_getter(values.to_numpy(), offsets, array)
+            return _NumberListColumn(values.to_numpy(), offsets, _valid_rows(array))
 
     elif pa.types.is_fixed_size_list(kind):
         values = array.flatten()
         if _is_number(values.type) and values.null_count == 0:
             size = kind.list_size
             offsets = np.arange(0, (len(array) + 1) * size, size)
-            return _list_row_getter(values.to_numpy(), offsets, array)
+            return _NumberListColumn(values.to_numpy(), offsets, _valid_rows(array))
 
-    return array.to_pylist().__getitem__
+    return _ObjectColumn(array.to_pylist())
 
 
-def _list_row_getter(values: np.ndarray, offsets: np.ndarray, array: Any) -> Callable[[int], Any]:
-    # Copy the rows, so that each sample owns its memory: a view would keep the full decoded
-    # block alive, and would be read-only.
+def _valid_rows(array: Any) -> Optional[np.ndarray]:
     if array.null_count == 0:
-        return lambda row: values[offsets[row] : offsets[row + 1]].copy()
+        return None
 
-    valid = array.is_valid().to_numpy(zero_copy_only=False)
-    return lambda row: values[offsets[row] : offsets[row + 1]].copy() if valid[row] else None
+    return array.is_valid().to_numpy(zero_copy_only=False)
 
 
 def _is_number(kind: Any) -> bool:
@@ -250,6 +315,31 @@ class _VortexShardReader:
         batch = pa.RecordBatch.from_struct_array(chunk.take(rows).to_arrow_array())
         return _DecodedBlock(start, stop, batch.columns)
 
+    def decode_rows(self, chunk_index: int, rows: list[int]) -> _DecodedBlock:
+        """Decode some sorted, unique rows of a chunk.
+
+        Returns:
+            A block whose row ``i`` is the row ``rows[i]`` of the file.
+        """
+        import pyarrow as pa
+
+        chunk_start = self.chunk_starts[chunk_index]
+
+        if self._chunks is None:
+            # A remote read gets full segments anyway, so decode the chunk and take the rows.
+            chunk_stop = self.chunk_starts[chunk_index + 1]
+            struct = self._scan.execute(row_range=(chunk_start, chunk_stop)).to_arrow_array(
+                combine_chunks=True
+            )
+            struct = struct.take(pa.array([row - chunk_start for row in rows]))
+        else:
+            vortex = require_vortex()
+            local_rows = vortex.array([row - chunk_start for row in rows])
+            struct = self._chunks[chunk_index].take(local_rows).to_arrow_array()
+
+        batch = pa.RecordBatch.from_struct_array(struct)
+        return _DecodedBlock(0, len(rows), batch.columns)
+
     def close(self) -> None:
         self._chunks = None
         self._scan = None
@@ -285,12 +375,24 @@ class VortexReader(WorkerLocalResource, IndexedSampleReader[FilteredSample]):
     def __init__(
         self,
         path: EPath,
-        shards: list[ShardInfo],
+        shards: Optional[list[ShardInfo]] = None,
         *,
         block_cache_size: int = 1,
         shard_cache_size: int = 16,
         part_filter: Optional[Callable[[str], bool]] = None,
     ):
+        """
+        Args:
+            path: The path of the dataset: a Vortex file, or a directory of Vortex shards.
+            shards: The shards of the dataset. If None, the path is one Vortex file.
+            block_cache_size: The number of decoded blocks to keep.
+            shard_cache_size: The number of shard files to keep open.
+            part_filter: If given, only the columns for which it returns True are read.
+        """
+        path = EPath(path)
+        if shards is None:
+            shards = [ShardInfo(name=path.name, path=path, count=count_vortex_rows(path))]
+
         assert shards, f"No Vortex shards found for {path}"
         assert block_cache_size >= 1 and shard_cache_size >= 1
 
@@ -387,6 +489,129 @@ class VortexReader(WorkerLocalResource, IndexedSampleReader[FilteredSample]):
 
         return sample
 
+    def get_samples(self, indices: Sequence[int]) -> list[dict[str, Any]]:
+        """Read the column values of many rows, in the order of the indices.
+
+        This is the fast path for a caller that reads many rows at a time. Each sample is a dict of
+        the column values, with no sample metadata (key, shard, restore key and sources). The
+        reader decodes the rows of each chunk together, and converts runs of consecutive rows to
+        Python values together. The indices can be in any order and can repeat.
+
+        Args:
+            indices: The global indices of the rows to read.
+
+        Returns:
+            One dict of column values for each index.
+        """
+        columns = self.columns
+        length = self._length
+        shard_starts = self._shard_starts
+
+        # This method reads many rows per call, so the steps for each index are in C.
+        if not isinstance(indices, list):
+            indices = list(indices)
+        if not indices:
+            return []
+
+        # Read the rows in the order of the file, so that the rows of each chunk are together.
+        sorted_indices = sorted(indices)
+        if sorted_indices[0] < 0 or sorted_indices[-1] >= length:
+            bad = next(idx for idx in indices if not 0 <= idx < length)
+            raise IndexError(f"Sample index {bad} out of range [0, {length}) in {self.path}")
+
+        if sorted_indices == indices:
+            order: Sequence[int] = range(len(indices))
+        else:
+            order = sorted(range(len(indices)), key=indices.__getitem__)
+
+        samples: list[Any] = [None] * len(indices)
+        position = 0
+
+        while position < len(indices):
+            idx = sorted_indices[position]
+            shard_index = 0 if len(shard_starts) == 2 else bisect_right(shard_starts, idx) - 1
+            shard_start = shard_starts[shard_index]
+            chunk_starts = self._shard_reader(shard_index).chunk_starts
+            chunk_index = bisect_right(chunk_starts, idx - shard_start) - 1
+            chunk_stop = shard_start + chunk_starts[chunk_index + 1]
+
+            # The positions in the order that have rows in this chunk.
+            group_stop = bisect_left(sorted_indices, chunk_stop, position)
+            group = order[position:group_stop]
+            first = idx - shard_start
+            last = sorted_indices[group_stop - 1] - shard_start
+
+            # The rows are consecutive if their span has the size of the group and they do not
+            # repeat. A repeat with a gap also has that span, so compare the rows to the span.
+            consecutive = last - first + 1 == len(group) and sorted_indices[
+                position:group_stop
+            ] == list(range(idx, idx + len(group)))
+
+            if consecutive:
+                # Consecutive rows: convert all rows of a column together.
+                block = self._find_block(shard_index, first, last + 1)
+                column_values = block.column_values(first, last + 1)
+                if len(columns) == 1:
+                    name = columns[0]
+                    group_samples = [{name: value} for value in column_values[0]]
+                else:
+                    group_samples = [dict(zip(columns, values)) for values in zip(*column_values)]
+
+                if isinstance(group, range):
+                    # Indices in order: the samples of the group are together in the result.
+                    samples[group.start : group.stop] = group_samples
+                else:
+                    for sample_position, sample in zip(group, group_samples):
+                        samples[sample_position] = sample
+            else:
+                rows = [row - shard_start for row in sorted_indices[position:group_stop]]
+                row_blocks = self._scattered_blocks(shard_index, chunk_index, rows)
+                for sample_position, row in zip(group, rows):
+                    block, block_row = row_blocks[row]
+                    samples[sample_position] = dict(zip(columns, block.values(block_row)))
+
+            position = group_stop
+
+        return samples
+
+    def _scattered_blocks(
+        self, shard_index: int, chunk_index: int, rows: list[int]
+    ) -> dict[int, tuple[_DecodedBlock, int]]:
+        """Get blocks that hold the sorted rows of one chunk, with gaps or repeats between them.
+
+        Returns:
+            For each row, the block that holds it and the row number to read from that block.
+        """
+        unique_rows = sorted(set(rows))
+        first, last = unique_rows[0], unique_rows[-1]
+
+        # Many rows: a decode of the full span costs less than a decode of each row.
+        if len(unique_rows) > _MAX_WINDOW_ROWS:
+            block = self._find_block(shard_index, first, last + 1)
+            return {row: (block, row) for row in unique_rows}
+
+        # Rows in cached blocks need no decode. Decode the other rows together, which costs about
+        # as much as a decode of one row. The cache does not keep that block, because a later read
+        # of these rows in order would not continue it.
+        row_blocks: dict[int, tuple[_DecodedBlock, int]] = {}
+        missing = []
+        cached_blocks = self._chunk_blocks.get((shard_index, chunk_index), ())
+        for row in unique_rows:
+            for block in cached_blocks:
+                if block.start <= row < block.stop:
+                    row_blocks[row] = (block, row)
+                    break
+            else:
+                missing.append(row)
+
+        if missing:
+            # Row i of this block is the row missing[i] of the file.
+            decoded = self._shard_reader(shard_index).decode_rows(chunk_index, missing)
+            for block_row, row in enumerate(missing):
+                row_blocks[row] = (decoded, block_row)
+
+        return row_blocks
+
     def _block(self, shard_index: int, row: int) -> _DecodedBlock:
         """Get the decoded block of a row, from the cache or else from the file."""
         last_block = self._last_block
@@ -400,15 +625,21 @@ class VortexReader(WorkerLocalResource, IndexedSampleReader[FilteredSample]):
 
         return block
 
-    def _find_block(self, shard_index: int, row: int) -> _DecodedBlock:
+    def _find_block(self, shard_index: int, row: int, stop: Optional[int] = None) -> _DecodedBlock:
+        """Get a block that holds the rows ``[row, stop)``, from the cache or else from the file.
+
+        The rows must be in one chunk. If ``stop`` is None, the block holds at least ``row``.
+        """
         shard_reader = self._shard_reader(shard_index)
         chunk_starts = shard_reader.chunk_starts
         chunk_index = bisect_right(chunk_starts, row) - 1
+        if stop is None:
+            stop = row + 1
 
         blocks = self._chunk_blocks.get((shard_index, chunk_index))
         if blocks is not None:
             for block in blocks:
-                if block.start <= row < block.stop:
+                if block.start <= row and stop <= block.stop:
                     self._blocks.move_to_end(block)
                     return block
 
@@ -417,10 +648,10 @@ class VortexReader(WorkerLocalResource, IndexedSampleReader[FilteredSample]):
         if row == chunk_starts[chunk_index] and chunk_index > 0:
             previous = self._chunk_blocks.get((shard_index, chunk_index - 1))
 
-        rows = 1
+        rows = stop - row
         for block in previous or ():
             if block.stop == row:
-                rows = (block.stop - block.start) * _WINDOW_GROWTH
+                rows = max(rows, (block.stop - block.start) * _WINDOW_GROWTH)
                 break
 
         stop = min(row + rows, chunk_starts[chunk_index + 1])

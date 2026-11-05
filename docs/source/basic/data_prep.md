@@ -428,6 +428,27 @@ shard does not agree with the manifest, reading that shard fails. Run `energon p
 directory has tar files, `energon prepare` prepares it as a WebDataset and ignores the Vortex
 files. A directory with both JSONL and Vortex files needs `--exclude` to select one format.
 
+### Reading Many Rows at a Time
+
+The data loader reads one sample at a time. If your code reads many rows at a time, for example
+a custom sampler or an offline tool, use `VortexReader.get_samples` from
+`megatron.energon.flavors.vortex`. It decodes the rows of each Vortex chunk together and converts runs of consecutive rows to Python
+values together, so it is the fastest way to read a Vortex dataset:
+
+```python
+from megatron.energon.flavors.vortex import VortexReader
+
+reader = VortexReader("/data/my_dataset.vortex", part_filter=lambda part: part == "tokens")
+samples = reader.get_samples(range(1024, 2048))
+tokens = [sample["tokens"] for sample in samples]
+reader.close()
+```
+
+Each sample is a dict of the column values, converted as described above. It does not include
+the sample metadata (`__key__`, `__sources__` and the restore key). The indices can be in any
+order and can repeat. For a directory of shards, pass the shards of the prepared dataset, for
+example `VortexReader(path, factory.shards)`.
+
 (wds-format)=
 ## Step 1: Creating a WebDataset
 
